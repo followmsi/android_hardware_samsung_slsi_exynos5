@@ -23,6 +23,7 @@ LOCAL_MODULE_PATH := $(TARGET_OUT_VENDOR_SHARED_LIBRARIES)/hw
 
 LOCAL_C_INCLUDES += \
 	hardware/samsung_slsi/exynos5/include \
+	hardware/samsung_slsi/exynos5/libexynosutils \
 	system/media/camera/include \
 	external/libjpeg-turbo
 
@@ -32,7 +33,7 @@ LOCAL_SRC_FILES:= \
 	ExynosCamera3Metadata.cpp \
 	ExynosCamera3Image.cpp
 
-LOCAL_SHARED_LIBRARIES:= libcutils liblog libhardware libcamera_metadata libjpeg libsync
+LOCAL_SHARED_LIBRARIES:= libcutils liblog libhardware libcamera_metadata libjpeg libsync libexynosgscaler
 
 LOCAL_MODULE := camera.$(TARGET_BOOTLOADER_BOARD_NAME)
 

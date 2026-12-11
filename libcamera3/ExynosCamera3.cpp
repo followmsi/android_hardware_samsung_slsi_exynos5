@@ -46,6 +46,7 @@
 #include "ExynosCamera3.h"
 #include "ExynosCamera3Image.h"
 #include "gralloc_priv.h"
+#include "exynos_gscaler.h"
 
 namespace android {
 
@@ -349,6 +350,8 @@ ExynosCamera3::ExynosCamera3(int cameraId, camera_module_t *hal2Module,
     m_nextPlaneMap = 0;
     m_frameCopy = NULL;
     m_frameCopySize = 0;
+    memset(m_gscUnits, 0, sizeof(m_gscUnits));
+    m_gscDisabled = false;
 
     if (find_camera_metadata_ro_entry(staticInfo, ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, &entry) == 0) {
         m_sensorW = entry.data.i32[0];
@@ -669,6 +672,7 @@ int ExynosCamera3::closeDevice()
     }
     if (m_hal2Running)
         m_stopHal2();
+    m_gscClose();
     m_clearPlaneMaps();
     pthread_mutex_lock(&m_watchdogLock);
     m_exitWatchdog = true;
@@ -1064,16 +1068,41 @@ void ExynosCamera3::m_handleRequest(pending_request_t *req)
      * its own when encoded, so preview keeps running meanwhile. */
     camera3_stream_buffer_t done[NUM_MAX_HAL3_STREAMS];
     uint32_t numDone = 0;
-    /* The module's buffers are uncached and slow to read: when the frame
-     * goes to more than one output, read it once into ordinary memory. */
+    /* Outputs in the module's own format and the video encoder's are
+     * copied by the GScaler, by DMA and all at once. The rest are copied
+     * here meanwhile: the module's buffers are uncached and slow to read,
+     * so when the frame goes to more than one of those it is read once
+     * into ordinary memory. */
+    int gscUnit[NUM_MAX_HAL3_STREAMS];
+    int res[NUM_MAX_HAL3_STREAMS];
+    int numGsc = 0, numFilled = 0;
+    for (uint32_t i = 0; i < req->numBuffers; i++) {
+        camera3_stream_buffer_t *out = &req->buffers[i];
+        gscUnit[i] = -1;
+        res[i] = -1;
+        if (out->stream->format == HAL_PIXEL_FORMAT_BLOB)
+            continue;
+        if (previewIndex >= 0 && numGsc < NUM_GSC_UNITS && m_gscStart(numGsc, previewIndex, out))
+            gscUnit[i] = numGsc++;
+        else
+            numFilled++;
+    }
     const uint8_t *planes[3] = { NULL, NULL, NULL };
     const uint8_t *const *previewPlanes = NULL;
-    int numFilled = 0;
-    for (uint32_t i = 0; i < req->numBuffers; i++)
-        if (req->buffers[i].stream->format != HAL_PIXEL_FORMAT_BLOB)
-            numFilled++;
     if (numFilled > 1 && previewIndex >= 0 && m_copyPreviewFrame(previewIndex, planes))
         previewPlanes = planes;
+    for (uint32_t i = 0; i < req->numBuffers; i++) {
+        camera3_stream_buffer_t *out = &req->buffers[i];
+        if (out->stream->format != HAL_PIXEL_FORMAT_BLOB && gscUnit[i] < 0)
+            res[i] = m_fillOutput(out, previewIndex, -1, req->settings, previewPlanes);
+    }
+    for (uint32_t i = 0; i < req->numBuffers; i++) {
+        camera3_stream_buffer_t *out = &req->buffers[i];
+        if (gscUnit[i] < 0)
+            continue;
+        /* a copy that fails is done again the slow way */
+        res[i] = m_gscFinish(gscUnit[i]) ? 0 : m_fillOutput(out, previewIndex, -1, req->settings, NULL);
+    }
     for (uint32_t i = 0; i < req->numBuffers; i++) {
         camera3_stream_buffer_t *out = &req->buffers[i];
         if (out->stream->format == HAL_PIXEL_FORMAT_BLOB && stillIndex >= 0) {
@@ -1081,10 +1110,11 @@ void ExynosCamera3::m_handleRequest(pending_request_t *req)
             stillIndex = -1;    /* now owned by the JPEG thread */
             continue;
         }
-        int res = m_fillOutput(out, previewIndex, -1, req->settings, previewPlanes);
-        out->status = (res == 0) ? CAMERA3_BUFFER_STATUS_OK : CAMERA3_BUFFER_STATUS_ERROR;
+        if (out->stream->format == HAL_PIXEL_FORMAT_BLOB)
+            res[i] = m_fillOutput(out, previewIndex, -1, req->settings, NULL);
+        out->status = (res[i] == 0) ? CAMERA3_BUFFER_STATUS_OK : CAMERA3_BUFFER_STATUS_ERROR;
         out->release_fence = -1;
-        if (res != 0)
+        if (res[i] != 0)
             m_notifyBufferError(req->frameNumber, out->stream);
         done[numDone++] = *out;
     }
@@ -1491,6 +1521,112 @@ void ExynosCamera3::m_clearPlaneMaps()
     memset(m_planeMaps, 0, sizeof(m_planeMaps));
     m_nextPlaneMap = 0;
     pthread_mutex_unlock(&m_planeMapLock);
+}
+
+/* ---- copying by GScaler ------------------------------------------------ */
+
+static const int kGscUnits[NUM_GSC_UNITS] = { 1, 2 };
+#define GSC_TIMEOUT_MS  3000
+
+static void describeGscImage(const private_handle_t *h, int w, int ht, exynos_gsc_img *img)
+{
+    memset(img, 0, sizeof(*img));
+    img->w = w;
+    img->h = ht;
+    img->fw = h->stride;
+    img->fh = h->vstride;
+    img->format = h->format;
+    img->yaddr = h->fd;
+    if (h->format == HAL_PIXEL_FORMAT_EXYNOS_YV12) {
+        /* V4L2's YVU420M: Y, Cr, Cb */
+        img->uaddr = h->fd2;
+        img->vaddr = h->fd1;
+    } else {
+        img->uaddr = h->fd1;
+        img->vaddr = h->fd2;
+    }
+    /* the GScaler syncs the CPU cache for buffers an app will read */
+    img->cacheable = ((h->flags & GRALLOC_USAGE_SW_READ_MASK) == GRALLOC_USAGE_SW_READ_OFTEN);
+    img->acquireFenceFd = -1;
+    img->releaseFenceFd = -1;
+}
+
+void ExynosCamera3::m_gscDisable(const char *why)
+{
+    ALOGW("(%s): %s: copying frames on the CPU instead", __FUNCTION__, why);
+    m_gscDisabled = true;
+    m_gscClose();
+}
+
+void ExynosCamera3::m_gscClose()
+{
+    for (int i = 0; i < NUM_GSC_UNITS; i++) {
+        if (m_gscUnits[i].gsc) {
+            exynos_gsc_stop_exclusive(m_gscUnits[i].gsc);
+            exynos_gsc_destroy(m_gscUnits[i].gsc);
+        }
+    }
+    memset(m_gscUnits, 0, sizeof(m_gscUnits));
+}
+
+/* Starts the copy of a preview frame into an output buffer on one GScaler
+ * unit. Returns false if this output has to be copied on the CPU. */
+bool ExynosCamera3::m_gscStart(int unit, int previewIndex, const camera3_stream_buffer_t *out)
+{
+    const private_handle_t *src = (const private_handle_t *)m_previewPool.handles[previewIndex];
+    const private_handle_t *dst = (const private_handle_t *)*out->buffer;
+    gsc_unit_t *u = &m_gscUnits[unit];
+    exynos_gsc_img s, d;
+
+    if (m_gscDisabled)
+        return false;
+    if (dst->format != HAL_PIXEL_FORMAT_EXYNOS_YV12 && dst->format != HAL_PIXEL_FORMAT_YCbCr_420_SP)
+        return false;
+    if (!u->gsc) {
+        u->gsc = exynos_gsc_create_exclusive(kGscUnits[unit], GSC_M2M_MODE, GSC_DUMMY, false);
+        if (!u->gsc) {
+            m_gscDisable("cannot open the GScaler");
+            return false;
+        }
+        u->configured = false;
+    }
+    describeGscImage(src, m_previewPool.width, m_previewPool.height, &s);
+    describeGscImage(dst, out->stream->width, out->stream->height, &d);
+
+    int key[10] = { (int)s.w, (int)s.h, (int)s.fw, (int)s.fh, (int)d.w, (int)d.h, (int)d.fw, (int)d.fh,
+                    (int)d.format, (int)d.cacheable };
+    if (!u->configured || memcmp(key, u->key, sizeof(key)) != 0) {
+        if (exynos_gsc_stop_exclusive(u->gsc) < 0 || exynos_gsc_config_exclusive(u->gsc, &s, &d) < 0) {
+            m_gscDisable("cannot configure the GScaler");
+            return false;
+        }
+        memcpy(u->key, key, sizeof(key));
+        u->configured = true;
+        ALOGD("(%s): unit %d: %dx%d to %dx%d format 0x%x", __FUNCTION__, kGscUnits[unit],
+            s.w, s.h, d.w, d.h, d.format);
+    }
+    if (exynos_gsc_run_exclusive(u->gsc, &s, &d) < 0) {
+        m_gscDisable("cannot run the GScaler");
+        return false;
+    }
+    /* the copy is waited for in m_gscFinish(), not through these */
+    if (s.releaseFenceFd >= 0)
+        close(s.releaseFenceFd);
+    if (d.releaseFenceFd >= 0)
+        close(d.releaseFenceFd);
+    return true;
+}
+
+bool ExynosCamera3::m_gscFinish(int unit)
+{
+    m_armWatchdog("GScaler", GSC_TIMEOUT_MS);
+    int res = exynos_gsc_wait_frame_done_exclusive(m_gscUnits[unit].gsc);
+    m_disarmWatchdog();
+    if (res < 0) {
+        m_gscDisable("the GScaler did not finish a frame");
+        return false;
+    }
+    return true;
 }
 
 /* Copies a preview frame out of the module's uncached buffer in one pass. */

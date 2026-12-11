@@ -98,6 +98,15 @@ typedef struct plane_map {
     size_t                  size[3];
 } plane_map_t;
 
+/* One GScaler unit, used to copy the preview frame into an output buffer by
+ * DMA. The hardware composer has units 0 and 3; 1 and 2 are free. */
+#define NUM_GSC_UNITS           2
+typedef struct gsc_unit {
+    void                   *gsc;            /* libexynosgscaler handle */
+    int                     key[10];        /* the configuration it was given */
+    bool                    configured;
+} gsc_unit_t;
+
 typedef struct hal2_request_src {
     camera2_request_queue_src_ops_t ops;    /* must be first */
     ExynosCamera3          *owner;
@@ -193,6 +202,10 @@ private:
                                              const size_t *size, bool fresh, void **map);
     void                    m_clearPlaneMaps();
     bool                    m_copyPreviewFrame(int index, const uint8_t *planes[3]);
+    bool                    m_gscStart(int unit, int previewIndex, const camera3_stream_buffer_t *out);
+    bool                    m_gscFinish(int unit);
+    void                    m_gscDisable(const char *why);
+    void                    m_gscClose();
 
     camera3_device_t        m_device;
     int                     m_cameraId;
@@ -284,6 +297,8 @@ private:
     pthread_mutex_t         m_planeMapLock;
     uint8_t                *m_frameCopy;
     size_t                  m_frameCopySize;
+    gsc_unit_t              m_gscUnits[NUM_GSC_UNITS];
+    bool                    m_gscDisabled;
 
     /* recovery from a HAL 2.0 module that stops or hangs */
     int                     m_stalls;
