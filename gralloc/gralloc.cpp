@@ -213,6 +213,13 @@ static int gralloc_alloc_yuv(int ionfd, int w, int h, int format,
         }
     }
 
+    // Framework YUV formats are a single allocation made by
+    // gralloc_alloc_framework_yuv(). Going on to the multi-plane path
+    // below allocated a second buffer of uninitialised size, which crashes
+    // the kernel's ION chunk heap.
+    if (format == HAL_PIXEL_FORMAT_YV12 || format == HAL_PIXEL_FORMAT_YCrCb_420_SP)
+        return gralloc_alloc_framework_yuv(ionfd, w, h, format, usage, ion_flags, hnd, stride);
+
     err = handle_yuv_format(ionfd, w, h, format, usage, ion_flags, hnd, stride, &luma_vstride,
                             &luma_size, &chroma_size, &planes);
     if (err)
