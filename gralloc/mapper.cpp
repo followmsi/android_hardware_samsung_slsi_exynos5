@@ -157,6 +157,52 @@ int gralloc_lock(gralloc_module_t const* module,
     return 0;
 }
 
+int gralloc_lock_ycbcr(gralloc_module_t const* module,
+                       buffer_handle_t handle, int usage,
+                       int l, int t, int w, int h,
+                       struct android_ycbcr *ycbcr)
+{
+    // Describes where the planes of a single-allocation YUV buffer are,
+    // for the flexible YCbCr_420_888 format and the framework formats
+    // laid out the same way.
+    if (private_handle_t::validate(handle) < 0 || !ycbcr)
+        return -EINVAL;
+
+    private_handle_t* hnd = (private_handle_t*)handle;
+    if (!hnd->base)
+        gralloc_map(module, hnd);
+    if (!hnd->base)
+        return -EINVAL;
+
+    uint8_t *base = (uint8_t *)hnd->base;
+    memset(ycbcr, 0, sizeof(*ycbcr));
+    switch (hnd->format) {
+    case HAL_PIXEL_FORMAT_YCbCr_420_888:
+    case HAL_PIXEL_FORMAT_YCrCb_420_SP:
+        ycbcr->y = base;
+        ycbcr->cr = base + hnd->stride * hnd->height;
+        ycbcr->cb = (uint8_t *)ycbcr->cr + 1;
+        ycbcr->ystride = hnd->stride;
+        ycbcr->cstride = hnd->stride;
+        ycbcr->chroma_step = 2;
+        break;
+    case HAL_PIXEL_FORMAT_YV12: {
+        size_t cstride = ((hnd->stride / 2) + 15) & ~15;
+        ycbcr->y = base;
+        ycbcr->cr = base + hnd->stride * hnd->height;
+        ycbcr->cb = (uint8_t *)ycbcr->cr + cstride * (hnd->height / 2);
+        ycbcr->ystride = hnd->stride;
+        ycbcr->cstride = cstride;
+        ycbcr->chroma_step = 1;
+        break;
+    }
+    default:
+        ALOGE("%s: unsupported format 0x%x", __func__, hnd->format);
+        return -EINVAL;
+    }
+    return 0;
+}
+
 int gralloc_unlock(gralloc_module_t const* module, 
                    buffer_handle_t handle)
 {

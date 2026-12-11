@@ -128,6 +128,12 @@ static int handle_framework_yuv_format(const int &w, const int &h, const int &fo
             *stride = w;
             *size = *stride * (h + (h + 1) / 2);
             break;
+        case HAL_PIXEL_FORMAT_YCbCr_420_888:
+            /* flexible YUV: laid out as NV21 (Y, then interleaved V/U) and
+             * described to users by lock_ycbcr() */
+            *stride = ALIGN(w, 16);
+            *size = *stride * (h + (h + 1) / 2);
+            break;
         default:
             ALOGE("invalid yuv format %d\n", format);
             return -EINVAL;
