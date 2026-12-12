@@ -31,6 +31,7 @@ exynos5_dirs := \
 	libhwjpeg \
 	libhwc \
 	libcamera2 \
+	libcamera3 \
 	mobicore \
 	libkeymaster \
 	libmemtrack \
