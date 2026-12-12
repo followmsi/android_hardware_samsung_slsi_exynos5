@@ -204,6 +204,7 @@ private:
     bool                    m_copyPreviewFrame(int index, const uint8_t *planes[3]);
     bool                    m_gscStart(int unit, int previewIndex, const camera3_stream_buffer_t *out);
     bool                    m_gscFinish(int unit);
+    void                    m_watchVideoFocus(int previewIndex);
     void                    m_gscDisable(const char *why);
     void                    m_gscClose();
 
@@ -246,6 +247,16 @@ private:
     /* 3A state, updated from requests and from HAL 2.0 notifications */
     uint8_t                 m_afMode;
     uint8_t                 m_afState;
+    bool                    m_videoAfHeld;      /* continuous-video: focused, lens held */
+    bool                    m_videoAfScanSeen;  /* the module has scanned since it was let go */
+    int64_t                 m_videoAfFreeSince;
+    /* scene watch while the lens is held (worker thread only) */
+    int                     m_videoAfFrame;
+    int                     m_videoAfSamples;
+    int                     m_videoAfOff;
+    uint64_t                m_videoAfSharp;
+    uint64_t                m_videoAfLuma;
+    int64_t                 m_videoAfHeldSince;
     int32_t                 m_afTriggerId;
     int32_t                 m_afRegion[5];      /* xmin, ymin, xmax, ymax, weight; weight 0 = none */
     int32_t                 m_aeCompensation;

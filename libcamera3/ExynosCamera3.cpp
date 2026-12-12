@@ -289,6 +289,15 @@ ExynosCamera3::ExynosCamera3(int cameraId, camera_module_t *hal2Module,
     m_requestsInFlight(0),
     m_afMode(ANDROID_CONTROL_AF_MODE_OFF),
     m_afState(ANDROID_CONTROL_AF_STATE_INACTIVE),
+    m_videoAfHeld(false),
+    m_videoAfScanSeen(false),
+    m_videoAfFreeSince(0),
+    m_videoAfFrame(0),
+    m_videoAfSamples(0),
+    m_videoAfOff(0),
+    m_videoAfSharp(0),
+    m_videoAfLuma(0),
+    m_videoAfHeldSince(0),
     m_afTriggerId(0),
     m_aeState(ANDROID_CONTROL_AE_STATE_INACTIVE),
     m_hal2AeState(ANDROID_CONTROL_AE_STATE_INACTIVE),
@@ -817,8 +826,16 @@ void ExynosCamera3::m_applySettings(const camera_metadata_t *settings)
     m_faceDetect = faceDetect;
     if (afMode != m_afMode) {
         ALOGV("(%s): AF mode %d -> %d", __FUNCTION__, m_afMode, afMode);
+        /* Continuous video after a focus the app asked for (a tap): the
+         * lens stays where that focus put it until the scene changes. */
+        bool keep = afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                && (m_afMode == ANDROID_CONTROL_AF_MODE_AUTO || m_afMode == ANDROID_CONTROL_AF_MODE_MACRO)
+                && m_afState == ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
         m_afMode = afMode;
-        m_afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
+        m_afState = keep ? ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED : ANDROID_CONTROL_AF_STATE_INACTIVE;
+        m_videoAfHeld = keep;
+        m_videoAfScanSeen = false;
+        m_videoAfFreeSince = monotonicNs();
         changed = true;
     }
     if (memcmp(region, m_afRegion, sizeof(region)) != 0) {
@@ -840,7 +857,17 @@ void ExynosCamera3::m_applySettings(const camera_metadata_t *settings)
         ALOGD("(%s): precapture, AE mode %d, flash %s", __FUNCTION__, aeMode, required ? "needed" : "not needed");
     }
 
-    if (m_hasAutoFocus && afTrigger == ANDROID_CONTROL_AF_TRIGGER_START && m_hal2) {
+    pthread_mutex_lock(&m_lock);
+    bool held = m_videoAfHeld && m_afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+    if (held && afTrigger == ANDROID_CONTROL_AF_TRIGGER_START)
+        m_afState = ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
+    else if (held && afTrigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL)
+        m_afState = ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED;
+    pthread_mutex_unlock(&m_lock);
+
+    if (held) {
+        /* the lens is already held in focus: nothing for the module to do */
+    } else if (m_hasAutoFocus && afTrigger == ANDROID_CONTROL_AF_TRIGGER_START && m_hal2) {
         /* Apps change the mode and region in the same request as the
          * trigger. The HAL 2.0 module takes mode and region from the
          * requests it pulls, so let it pull two with the new values before
@@ -962,9 +989,16 @@ void ExynosCamera3::m_handleRequest(pending_request_t *req)
         return;
     }
 
-    if (!m_hal2Running && m_startHal2() != 0) {
-        m_failRequest(req, true);
-        return;
+    if (!m_hal2Running) {
+        /* The module pulls its first requests while it starts. Have the
+         * app's modes in place by then: started on the previous focus mode
+         * and then given a continuous one, it sometimes never focuses.
+         * (Triggers wait for the second call: there is no module yet.) */
+        m_applySettings(req->settings);
+        if (m_startHal2() != 0) {
+            m_failRequest(req, true);
+            return;
+        }
     }
     m_applySettings(req->settings);
 
@@ -1028,6 +1062,7 @@ void ExynosCamera3::m_handleRequest(pending_request_t *req)
         if (ts > timestamp)
             timestamp = ts;
         m_stalls = 0;
+        m_watchVideoFocus(previewIndex);
     } else {
         ALOGE("(%s): frame %u: no preview frame from HAL2", __FUNCTION__, req->frameNumber);
         if (++m_stalls >= STALLS_BEFORE_RESTART) {
@@ -1523,6 +1558,95 @@ void ExynosCamera3::m_clearPlaneMaps()
     pthread_mutex_unlock(&m_planeMapLock);
 }
 
+/* ---- continuous video focus -------------------------------------------- */
+
+#define VIDEO_AF_INTERVAL       6       /* frames between samples */
+#define VIDEO_AF_SETTLE         2       /* samples skipped after the lens stops */
+#define VIDEO_AF_REFERENCE      5       /* samples averaged as the reference */
+#define VIDEO_AF_CHANGED        6       /* samples in a row that differ: over a second */
+#define VIDEO_AF_ROWS           24
+#define VIDEO_AF_MIN_HOLD_NS    2000000000LL
+#define VIDEO_AF_NO_SCAN_NS     1500000000LL
+
+/* While the lens is held for continuous video, compares the detail and
+ * brightness of a few rows of the frame with what they were when the lens
+ * stopped. A lasting change is a new scene or a subject that has moved:
+ * the module is then given continuous focus again until it reports focus. */
+void ExynosCamera3::m_watchVideoFocus(int previewIndex)
+{
+    pthread_mutex_lock(&m_lock);
+    /* no scan since the lens was let go: the module finds it in focus */
+    if (!m_videoAfHeld && m_afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            && m_afState == ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED
+            && monotonicNs() - m_videoAfFreeSince > VIDEO_AF_NO_SCAN_NS)
+        m_videoAfHeld = true;
+    bool held = m_videoAfHeld && m_afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
+    pthread_mutex_unlock(&m_lock);
+    if (!held) {
+        m_videoAfSamples = 0;
+        m_videoAfHeldSince = 0;
+        return;
+    }
+    if (m_videoAfSamples == 0 && m_videoAfHeldSince == 0)
+        m_videoAfHeldSince = monotonicNs();
+    if (++m_videoAfFrame < VIDEO_AF_INTERVAL)
+        return;
+    m_videoAfFrame = 0;
+
+    const hal2_buffer_pool_t *pool = &m_previewPool;
+    const uint8_t *y = (const uint8_t *)pool->virt[previewIndex][0];
+    int w = pool->width, h = pool->height;
+    int stride = ALIGN_UP(w, 32);
+    uint8_t row[1920];
+    uint64_t sharp = 0, luma = 0;
+    if (!y || w > (int)sizeof(row))
+        return;
+    for (int r = 0; r < VIDEO_AF_ROWS; r++) {
+        /* the module's buffers are uncached: read each row once */
+        memcpy(row, y + (size_t)(h * (r + 1) / (VIDEO_AF_ROWS + 1)) * stride, w);
+        for (int x = 0; x + 2 < w; x += 2) {
+            int d = row[x] - row[x + 2];
+            sharp += d < 0 ? -d : d;
+            luma += row[x];
+        }
+    }
+
+    int n = m_videoAfSamples++;
+    if (n < VIDEO_AF_SETTLE) {
+        m_videoAfSharp = m_videoAfLuma = 0;
+        m_videoAfOff = 0;
+        return;
+    }
+    if (n < VIDEO_AF_SETTLE + VIDEO_AF_REFERENCE) {
+        m_videoAfSharp += sharp;
+        m_videoAfLuma += luma;
+        if (n == VIDEO_AF_SETTLE + VIDEO_AF_REFERENCE - 1) {
+            m_videoAfSharp /= VIDEO_AF_REFERENCE;
+            m_videoAfLuma /= VIDEO_AF_REFERENCE;
+        }
+        return;
+    }
+    /* by 30% either way */
+    bool changed = sharp * 10 < m_videoAfSharp * 7 || sharp * 10 > m_videoAfSharp * 13
+                || luma * 10 < m_videoAfLuma * 7 || luma * 10 > m_videoAfLuma * 13;
+    m_videoAfOff = changed ? m_videoAfOff + 1 : 0;
+    if (m_videoAfOff < VIDEO_AF_CHANGED || monotonicNs() - m_videoAfHeldSince < VIDEO_AF_MIN_HOLD_NS)
+        return;
+
+    ALOGD("(%s): scene changed (detail %llu%%, brightness %llu%% of when focused): focusing again", __FUNCTION__,
+        (unsigned long long)(m_videoAfSharp ? sharp * 100 / m_videoAfSharp : 0),
+        (unsigned long long)(m_videoAfLuma ? luma * 100 / m_videoAfLuma : 0));
+    pthread_mutex_lock(&m_lock);
+    if (m_videoAfHeld && m_afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO) {
+        m_videoAfHeld = false;
+        m_videoAfScanSeen = false;
+        m_videoAfFreeSince = monotonicNs();
+        m_afState = ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
+    }
+    pthread_mutex_unlock(&m_lock);
+    m_videoAfSamples = 0;
+}
+
 /* ---- copying by GScaler ------------------------------------------------ */
 
 static const int kGscUnits[NUM_GSC_UNITS] = { 1, 2 };
@@ -1801,6 +1925,9 @@ int ExynosCamera3::m_startHal2Locked()
     m_stillWanted = false;
     m_convergeFrames = AE_CONVERGE_FRAMES;
     m_afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
+    m_videoAfHeld = false;
+    m_videoAfScanSeen = false;
+    m_videoAfFreeSince = monotonicNs();
     pthread_mutex_unlock(&m_lock);
 
     m_hal2->ops->set_notify_callback(m_hal2, HAL2_notify, this);
@@ -2054,6 +2181,12 @@ int ExynosCamera3::hal2DequeueRequest(camera_metadata_t **request)
     still = m_stillWanted;
     m_stillWanted = false;
     afMode = m_afMode;
+    /* The image processor's continuous modes never settle while recording:
+     * the lens moves back and forth about once a second. For continuous
+     * video, let it focus once and then hold the lens; m_watchVideoFocus()
+     * lets it focus again when the scene changes. */
+    if (afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        afMode = m_videoAfHeld ? ANDROID_CONTROL_AF_MODE_OFF : ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
     int32_t aeCompensation = m_aeCompensation;
     int32_t cropWidth = m_cropWidth;
     bool torch = m_torchMode || m_flashForStill;
@@ -2186,9 +2319,23 @@ void ExynosCamera3::hal2Notify(int32_t msgType, int32_t ext1, int32_t ext2, int3
     switch (msgType) {
     case CAMERA2_MSG_AUTOFOCUS:
         pthread_mutex_lock(&m_lock);
+        if (m_videoAfHeld) {
+            /* the lens is held: the module's state is no longer the app's */
+            pthread_mutex_unlock(&m_lock);
+            break;
+        }
         if (m_afState != (uint8_t)ext1)
             ALOGD("(%s): AF state %d -> %d (mode %d, trigger %d)", __FUNCTION__, m_afState, ext1, m_afMode, ext2);
         m_afState = (uint8_t)ext1;
+        if (m_afState == ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN)
+            m_videoAfScanSeen = true;
+        /* "focused" with no scan before it may be the state from before
+         * the lens was let go: m_watchVideoFocus() holds it after a wait */
+        if (m_afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO && m_videoAfScanSeen
+                && m_afState == ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED) {
+            ALOGV("(%s): continuous video focused: holding the lens", __FUNCTION__);
+            m_videoAfHeld = true;
+        }
         pthread_mutex_unlock(&m_lock);
         break;
     case CAMERA2_MSG_ERROR:
