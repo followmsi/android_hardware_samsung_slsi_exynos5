@@ -77,6 +77,11 @@ extern int gralloc_lock(gralloc_module_t const* module,
                         int l, int t, int w, int h,
                         void** vaddr);
 
+extern int gralloc_lock_ycbcr(gralloc_module_t const* module,
+                              buffer_handle_t handle, int usage,
+                              int l, int t, int w, int h,
+                              struct android_ycbcr *ycbcr);
+
 extern int gralloc_unlock(gralloc_module_t const* module, 
                           buffer_handle_t handle);
 
@@ -107,6 +112,8 @@ base: {
     unregisterBuffer: gralloc_unregister_buffer,
     lock: gralloc_lock,
     unlock: gralloc_unlock,
+    perform: NULL,
+    lock_ycbcr: gralloc_lock_ycbcr,
 },
 framebuffer: 0,
 flags: 0,
@@ -212,6 +219,14 @@ static int gralloc_alloc_yuv(int ionfd, int w, int h, int format,
             format = HAL_PIXEL_FORMAT_YCbCr_420_SP; // NV12M
         }
     }
+
+    // Framework YUV formats are a single allocation made by
+    // gralloc_alloc_framework_yuv(). Going on to the multi-plane path
+    // below allocated a second buffer of uninitialised size, which crashes
+    // the kernel's ION chunk heap.
+    if (format == HAL_PIXEL_FORMAT_YV12 || format == HAL_PIXEL_FORMAT_YCrCb_420_SP ||
+            format == HAL_PIXEL_FORMAT_YCbCr_420_888)
+        return gralloc_alloc_framework_yuv(ionfd, w, h, format, usage, ion_flags, hnd, stride);
 
     err = handle_yuv_format(ionfd, w, h, format, usage, ion_flags, hnd, stride, &luma_vstride,
                             &luma_size, &chroma_size, &planes);
